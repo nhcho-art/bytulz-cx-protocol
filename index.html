@@ -1356,6 +1356,9 @@ var QA_CLOSING = "고객님의 더 나은 일상을 응원합니다.\n감사합�
 var QA_KAKAO_VIDEO = '카카오톡 > 더보기 > 상단 돋보기 > "바이툴즈(BYTULZ) 서비스" 검색 후 채널 추가 > [채팅 상담] 으로 영상 보내주시면 엔지니어 확인 후 빠르게 안내해 드리겠습니다.';
 var QA_STORAGE_KEY = "bytulz_cx_qa_manual_v1";
 
+/* 구글 시트 실시간 연동: Apps Script 웹 앱 URL을 아래에 입력하면 모든 팀원 PC에 실시간 공유됩니다. */
+var QA_SHEET_URL = "https://script.google.com/macros/s/AKfycbzE9vUW-gEwgUPVryUqr8ainaNdKk_9bvXdf0j0uRqGyo9ej7N4GpPUWzFGXc9VxlZKsA/exec";
+
 var QA_DEFAULT_DATA = {
  title: "BYTULZ(바이툴즈) 음식물처리기 Q&A 매뉴얼",
  version: "v1.0",
@@ -1400,11 +1403,11 @@ var qaSearch = "";
 var qaExpanded = new Set();
 var qaTocExpanded = new Set();
 var qaTocVisible = true;
-var qaSaveState = "local"; // "local" | "cloud-saved" | "cloud-saving" | "temp"
+var qaSaveState = QA_SHEET_URL ? "sheet-loading" : "local"; // "sheet-loading" | "sheet-saved" | "sheet-saving" | "sheet-error" | "cloud-saved" | "cloud-saving" | "local" | "temp"
 var qaToastTimer = null;
 var qaSaveTimer = null;
 
-// 로컬 스토리지 초기 로드
+// 로컬 스토리지 초기 로드 (구글 시트 연동 시에는 빠른 표시용 캐시로 동작)
 (function qaLoadLocal() {
  try {
   var raw = localStorage.getItem(QA_STORAGE_KEY);
@@ -1414,16 +1417,20 @@ var qaSaveTimer = null;
   }
   localStorage.setItem("__qa_test__", "1");
   localStorage.removeItem("__qa_test__");
-  qaSaveState = "local";
+  if (!QA_SHEET_URL) qaSaveState = "local";
  } catch (e) {
-  qaSaveState = "temp";
+  if (!QA_SHEET_URL) qaSaveState = "temp";
  }
 })();
 
 function qaBadgeHtml() {
+ if (qaSaveState === "sheet-saved") return '<span id="qaSaveBadge" class="qa-badge saved"><i></i>구글 시트 실시간 연동됨</span>';
+ if (qaSaveState === "sheet-saving") return '<span id="qaSaveBadge" class="qa-badge saving"><i></i>시트 저장 중...</span>';
+ if (qaSaveState === "sheet-loading") return '<span id="qaSaveBadge" class="qa-badge saving"><i></i>시트 불러오는 중...</span>';
+ if (qaSaveState === "sheet-error") return '<span id="qaSaveBadge" class="qa-badge warn"><i></i>시트 연결 실패 (로컬 저장)</span>';
  if (qaSaveState === "cloud-saved") return '<span id="qaSaveBadge" class="qa-badge saved"><i></i>클라우드 자동 저장됨</span>';
  if (qaSaveState === "cloud-saving") return '<span id="qaSaveBadge" class="qa-badge saving"><i></i>저장 중...</span>';
- if (qaSaveState === "local") return '<span id="qaSaveBadge" class="qa-badge saved"><i></i>자동 저장됨</span>';
+ if (qaSaveState === "local") return '<span id="qaSaveBadge" class="qa-badge warn" title="구글 시트 URL이 연결되지 않아 현재 PC 브라우저에만 저장됩니다."><i></i>내 PC에만 저장됨 (시트 미연동)</span>';
  return '<span id="qaSaveBadge" class="qa-badge warn"><i></i>임시모드 (백업 권장)</span>';
 }
 
@@ -1435,12 +1442,83 @@ function qaUpdateBadgeUI() {
  el.replaceWith(tmp.firstChild);
 }
 
+/* 구글 시트에서 최신 Q&A 매뉴얼 불러오기 */
+function qaSheetLoad(manual) {
+ if (!QA_SHEET_URL) return;
+ qaSaveState = "sheet-loading";
+ qaUpdateBadgeUI();
+ var ctl = new AbortController(), tm = setTimeout(function () { ctl.abort(); }, 10000);
+ fetch(QA_SHEET_URL + (QA_SHEET_URL.indexOf("?") > -1 ? "&" : "?") + "t=" + Date.now(), { signal: ctl.signal })
+  .then(function (res) { return res.json(); })
+  .then(function (json) {
+   clearTimeout(tm);
+   if (json && json.ok && !json.empty && json.data && Array.isArray(json.data.sections) && Array.isArray(json.data.items)) {
+    qaData = json.data;
+    MTEXT.qa = null; MITEMS.qa = null;
+    try { localStorage.setItem(QA_STORAGE_KEY, JSON.stringify(qaData)); } catch (e) {}
+    qaSaveState = "sheet-saved";
+    qaRefreshPanel();
+    if (manual) qaShowToast("구글 시트에서 최신 Q&A를 불러왔습니다.");
+   } else if (json && json.ok && json.empty) {
+    // 시트가 비어 있으면 현재 기본 데이터를 최초 1회 시트에 업로드
+    qaSheetSave(qaData);
+   } else {
+    qaSaveState = "sheet-error";
+    qaUpdateBadgeUI();
+    if (manual) qaShowToast("시트 데이터를 불러오지 못했습니다.");
+   }
+  })
+  .catch(function () {
+   clearTimeout(tm);
+   qaSaveState = "sheet-error";
+   qaUpdateBadgeUI();
+   if (manual) qaShowToast("구글 시트 연결에 실패했습니다.");
+  });
+}
+
+/* 수정된 Q&A 매뉴얼을 구글 시트에 저장 */
+function qaSheetSave(data) {
+ if (!QA_SHEET_URL) return;
+ qaSaveState = "sheet-saving";
+ qaUpdateBadgeUI();
+ fetch(QA_SHEET_URL, {
+  method: "POST",
+  headers: { "Content-Type": "text/plain;charset=utf-8" },
+  body: JSON.stringify(data)
+ })
+  .then(function (res) { return res.json(); })
+  .then(function (json) {
+   if (json && json.ok) {
+    qaSaveState = "sheet-saved";
+   } else {
+    qaSaveState = "sheet-error";
+   }
+   qaUpdateBadgeUI();
+  })
+  .catch(function () {
+   qaSaveState = "sheet-error";
+   qaUpdateBadgeUI();
+  });
+}
+
 function qaPersist(immediate) {
  MTEXT.qa = null; MITEMS.qa = null;
  try {
   localStorage.setItem(QA_STORAGE_KEY, JSON.stringify(qaData));
-  if (qaSaveState === "temp") qaSaveState = "local";
+  if (!QA_SHEET_URL && qaSaveState === "temp") qaSaveState = "local";
  } catch (e) {}
+
+ if (QA_SHEET_URL) {
+  qaSaveState = "sheet-saving";
+  qaUpdateBadgeUI();
+  if (qaSaveTimer) { clearTimeout(qaSaveTimer); qaSaveTimer = null; }
+  if (immediate) {
+   qaSheetSave(qaData);
+  } else {
+   qaSaveTimer = setTimeout(function () { qaSaveTimer = null; qaSheetSave(qaData); }, 700);
+  }
+  return;
+ }
 
  if (typeof window.__qaCloudSave === "function") {
   qaSaveState = "cloud-saving";
@@ -1545,6 +1623,7 @@ function vQa() {
   '<div class="qa-tl">' +
    '<button class="qa-btn" onclick="qaToggleTocSidebar()">' + (qaTocVisible ? "목차 숨기기" : "목차 보이기") + "</button>" +
    qaBadgeHtml() +
+   (QA_SHEET_URL ? '<button class="qa-btn" onclick="qaSheetLoad(true)" title="구글 시트에서 최신 수정본 다시 불러오기">시트 새로고침</button>' : "") +
   "</div>" +
   '<div class="qa-tr">' +
    '<button class="qa-btn" onclick="qaToggleAllItems()">' + (allExp ? "전체 접기" : "전체 펼치기") + "</button>" +
@@ -2362,15 +2441,17 @@ else if (h0 === "contact") { state.cat = "contact"; view("m"); }
 else if (h0.indexOf("m") === 0) { var mm = h0.split("-")[1]; if (mm && MVIEW[mm]) state.cat = mm; view("m"); }
 else view("c");
 vLoad();
+qaSheetLoad(false);
 </script>
 
-<!-- 클라우드 실시간 자동 저장 연동 (환경 지원 시 자동 활성화, 미지원 시 로컬 자동 저장 유지) -->
+<!-- 클라우드 실시간 자동 저장 연동 (구글 시트 미연동 환경에서만 보조 작동) -->
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
 import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
 (async function initQaCloud() {
+ if (typeof QA_SHEET_URL !== "undefined" && QA_SHEET_URL) return;
  if (typeof __firebase_config === "undefined" || !__firebase_config) return;
  try {
   var appId = typeof __app_id !== "undefined" ? __app_id : "default-app-id";
